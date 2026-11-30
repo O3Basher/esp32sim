@@ -37,12 +37,16 @@ See the [reproducible build recipe](../examples/hello_world-classic/README.md).
 
 The core includes DRAM, IRAM, RTC RAM, flash MMUs, DPORT interrupt routing and
 secondary-core control, eFuse, SPI flash, three UARTs, GPIO/IO_MUX, RTC control,
-and timer groups including LACT. `none` and `esp32dev` select the bare module.
+timer groups including LACT, and the legacy FRC1/FRC2 timers (`0x3ff4_7000`,
+ESP-IDF v3.3 and v4.4.7 `soc/frc_timer_reg.h`, interrupt sources 56/57) used by
+ESP-IDF v3.x `esp_timer` builds such as factory ESP-AT. `none` and `esp32dev`
+select the bare module; `wroom32` (alias `esp32-wroom-32`) selects the bare
+Espressif ESP32-WROOM-32 module (ESP32-D0WDQ6, 4 MB flash, no PSRAM allowed).
 The default board option also selects the bare module for this chip.
 `ttgo-tdisplay` (alias `tdisplay`) is the LilyGO TTGO T-Display, see below.
 `ulanzi-tc001` (alias `tc001`) is the Ulanzi TC001 pixel clock, a 32×8 WS2812 matrix on RMT
 ([boards.md](boards.md#ulanzi-tc001--ulanzi-tc001-pixel-clock-classic-esp32)).
-WASM accepts the `esp32` chip identifier. Boot applications through ROM.
+WASM accepts the `esp32` and `wroom32` board identifiers. Boot applications through ROM.
 
 T0/T1 and LACT use 64-bit counters and the shared timer stepping logic.
 LACT sleep-time RTC stepping and timer-group watchdog execution are not modeled. Peripheral extensions are separate changes in the stack.

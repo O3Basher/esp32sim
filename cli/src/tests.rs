@@ -230,3 +230,21 @@ fn imu_motion_reaches_the_s3_and_s31_imu_boards() {
     let o = parse(&["esp32sim", "--board", "mosaico"].map(String::from), "esp32s31");
     assert_eq!(setup_s31(&o).bus.board.imu_motion(), 0);
 }
+
+#[test]
+fn wroom32_defaults_to_4mb_flash_no_psram_and_rejects_nonzero_psram() {
+    for alias in ["wroom32", "esp32-wroom-32"] {
+        let o = parse(&["esp32sim", "--chip", "esp32", "--board", alias].map(String::from), "s3");
+        let m = setup_esp32(&o);
+        assert_eq!(m.bus.board.name(), "wroom32");
+        assert!(!m.bus.board.uses_gpio_edges());
+        assert_eq!(m.bus.flash.len(), 4 << 20);
+        let o0 = parse(&["esp32sim", "--chip", "esp32", "--board", alias, "--psram-mb", "0"].map(String::from), "s3");
+        assert_eq!(setup_esp32(&o0).bus.board.name(), "wroom32");
+    }
+    assert_eq!(validate_esp32_psram("wroom32", 0), Ok(0));
+    for mb in [1, 2, 4, 8] {
+        assert!(validate_esp32_psram("wroom32", mb).unwrap_err().contains("ESP32-WROOM-32 has no PSRAM"));
+    }
+    assert_eq!(validate_esp32_psram("none", 4), Ok(4 << 20));
+}
