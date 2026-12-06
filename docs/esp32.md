@@ -39,7 +39,10 @@ The core includes DRAM, IRAM, RTC RAM, flash MMUs, DPORT interrupt routing and
 secondary-core control, eFuse, SPI flash, three UARTs, GPIO/IO_MUX, RTC control,
 timer groups including LACT, and the legacy FRC1/FRC2 timers (`0x3ff4_7000`,
 ESP-IDF v3.3 and v4.4.7 `soc/frc_timer_reg.h`, interrupt sources 56/57) used by
-ESP-IDF v3.x `esp_timer` builds such as factory ESP-AT. `none` and `esp32dev`
+ESP-IDF v3.x `esp_timer` builds such as factory ESP-AT. Unmapped PIF data reads in
+`0x5000_2000..0x6000_0000` (inside the 512 MiB `0x4000_0000..0x6000_0000` DTLB region that
+`cpu_configure_region_protection` leaves open for `RTC_SLOW`) return `0` rather than raising
+`LoadProhibited`. `none` and `esp32dev`
 select the bare module; `wroom32` (alias `esp32-wroom-32`) selects the bare
 Espressif ESP32-WROOM-32 module (ESP32-D0WDQ6, 4 MB flash, no PSRAM allowed).
 The default board option also selects the bare module for this chip.
