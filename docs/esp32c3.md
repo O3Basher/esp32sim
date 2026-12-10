@@ -110,7 +110,7 @@ Console-only, real time, from the same mask ROM and binaries. See [wasm.md](wasm
 | CPU | RV32IMC, machine mode, `mstatus`/`mtvec`/`mepc`/`mcause`/`mtval`, vectored traps, WFI |
 | Interrupts | the C3 interrupt matrix: 62 sources → 31 lines, per-line priority and threshold, level and edge, plus the four `FROM_CPU` software interrupts |
 | Memory | 400 KB SRAM (SRAM1 dual-mapped IRAM/DRAM), mask ROM, RTC slow RAM, 8 MB flash cache windows through a 128-entry MMU |
-| Peripherals | UART0/1, USB-Serial/JTAG, systimer, TIMG0/1, GPIO, RTC_CNTL with RTC watchdog reset stages, efuse, SPI0/1 flash controller, GDMA, GP-SPI2 master (MOSI only, data from GDMA, as esp-hal's `SpiDma::write_buffer` drives it), SHA/AES/RSA, cache controller, hardware RNG |
+| Peripherals | UART0/1, USB-Serial/JTAG, systimer, TIMG0/1, GPIO, RTC_CNTL with RTC watchdog reset stages, efuse, SPI0/1 flash controller, GDMA, GP-SPI2 master (CPU buffer or GDMA in both directions: MOSI from the OUT channel, as esp-hal's `SpiDma::write_buffer` drives it, MISO into the IN channel of trigger 0), SHA/AES/RSA, cache controller, hardware RNG |
 
 Peripheral models are **shared with the S3 through the `esp-periph` crate** wherever the IP is
 identical (which is most of it — same UART, same systimer, same timer groups, same USB-Serial/JTAG,
@@ -127,7 +127,7 @@ $OD -d examples/hello_world-c3/build/hello_world.elf > /tmp/app.dis
 RISCV_DIS_FILES=/tmp/rom.dis:/tmp/app.dis cargo test -p riscv-rv32 --release
 ```
 
-LEDC models low-speed timers, static duty latching and GPIO-matrix frequency/duty observation through `--pwm PIN`. Hardware fades and sampled PWM edges are not modelled.
+LEDC models low-speed timers, duty latching, hardware fades ending with DUTY_CHNG_END, and GPIO-matrix frequency/duty observation through `--pwm PIN`. Sampled PWM edges are not modelled.
 
 ## Wi-Fi station
 
@@ -149,6 +149,11 @@ for firmware hashes, commands and limits. No physical C3 Wi-Fi comparison was ru
 (`web/wasm/fw/public/c3-wifi-*`): scan, WPA2, DHCP and five pings, with the console, the WiFi
 counts and the interrupt count pinned.
 
+The guest can be the access point too: `--wifi-sta ssid=…,psk=…` puts a virtual station on the
+air that joins it, completes WPA2 and takes a lease from the guest's DHCP server
+(docs/wifi-plan.md). `wifi_softap_c3` runs `examples/wifi-softap` built for the C3
+(`web/wasm/fw/public/c3-*softap*`).
+
 ## Not there yet
 
 - **Watchdogs.** The [timer-group watchdogs](../esp-periph/src/timg.rs) are register RAM and never fire. The [RTC watchdog](../esp-periph/src/rtc_cntl.rs) supports reset stages, feed and write protection at the C3 register offsets; its interrupt stage sets raw status but does not interrupt the CPU.
@@ -167,9 +172,11 @@ counts and the interrupt count pinned.
   register with `--log-periph` the moment a firmware wants it.
 - **`Saved PC`** on a non-power-on reset: the ROM reads a PC the previous reset stashed in RTC
   memory, which the emulator does not write.
-- **Speed work** — the C3 bus does a plain address-range walk per access; it has none of the S3's
-  software TLB, block interpreter or JIT. It still runs ~200–300 Minsn/s (well above the C3's
-  160 MHz) because the workload is light, but a busy firmware would want the same treatment.
+- **Speed work** — the C3 runs the RV32 decoded blocks and their JIT ([EX265](experiments.md#ex265),
+  [EX269](experiments.md#ex269)): its bus keeps a code version per 256-byte page of SRAM (one for
+  both the IRAM and the DRAM view) and RTC memory, one for the ROM and one for the flash windows,
+  moved by CPU stores, GDMA, the WiFi and BLE models, SPI1 program/erase in mapped flash and MMU
+  writes. Each access is still a plain address-range walk; there is no software TLB.
 
 ## Gotchas found bringing it up
 

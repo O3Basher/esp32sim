@@ -65,6 +65,11 @@ pub enum StaLink { Listening, Authenticating, Associating, Handshake, Joined }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Dhcp { Idle, Discovering, Requesting, Bound, Renewing, Rebinding }
 
+/// The station's place on the guest's network while it holds a lease (`VirtualSta::peer`): its
+/// address, and the DHCP server that leased it, by address (option 54) and MAC (the ACK's source).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Peer { pub ip: [u8; 4], pub server: [u8; 4], pub server_mac: [u8; 6] }
+
 pub struct VirtualSta {
     pub cfg: StaConfig,
     pub log: bool,
@@ -92,8 +97,10 @@ pub struct VirtualSta {
     /// the DHCP server's MAC, from its ACK: a renewal goes to it unicast
     server_mac: [u8; 6],
     pub lease: Option<[u8; 4]>,
+    /// when the first REQUEST of the current exchange went out; the ACK's times count from it
+    request_us: Option<u64>,
     /// when the lease reaches T1 (renew with the server), T2 (rebind with any) and its end, from
-    /// the ACK; `u64::MAX` for a lease without an end
+    /// the ACK's times and `request_us`; `u64::MAX` for a lease without an end
     t1_us: u64,
     t2_us: u64,
     lease_end_us: u64,
@@ -110,6 +117,8 @@ pub struct VirtualSta {
     pub renewals: u64,
     /// joins completed, frames sent to the access point, frames taken from it
     pub stats: (u64, u64, u64),
+    /// data frames dropped because the air already held `AIR_QUEUE_MAX` for the access point
+    pub air_dropped: u64,
     /// join attempts started, from a beacon
     pub attempts: u64,
     /// why the station is not joined, the last reason it had: a refusal, a network it cannot join
@@ -139,20 +148,31 @@ impl VirtualSta {
         let xid = u32::from_be_bytes([seed[0], seed[1], seed[2], seed[3]]);
         VirtualSta { cfg, log, state: StaLink::Listening, host: true, bssid: [0; 6], channel: 1, seq: 0, queue: Vec::new(), pmk,
                      snonce, anonce: [0; 32], ptk: Vec::new(), keys: false, pn: 0, deadline_us: None, rejoin_after_us: 0,
-                     dhcp: Dhcp::Idle, xid, offered: [0; 4], server: [0; 4], server_mac: [0; 6], lease: None, t1_us: u64::MAX,
+                     dhcp: Dhcp::Idle, xid, offered: [0; 4], server: [0; 4], server_mac: [0; 6], lease: None, request_us: None, t1_us: u64::MAX,
                      t2_us: u64::MAX, lease_end_us: u64::MAX, last_tx_us: 0, keepalive_us: KEEPALIVE_US, protected_keepalive: false,
-                     keepalives: 0, renewals: 0, stats: (0, 0, 0), attempts: 0,
+                     keepalives: 0, renewals: 0, stats: (0, 0, 0), air_dropped: 0, attempts: 0,
                      problem: None, last_beacon_us: 0, last_tsf: 0, sent: Vec::new(), rsn: Vec::new(), refusals: (0, 0), group_tkip: false }
     }
 
     /// The channel of the guest's access point, from its DS Parameter Set; 1 before a beacon.
     pub fn channel(&self) -> u8 { self.channel }
+    /// The guest access point's BSSID, from its beacon; zero before the station heard one.
+    pub fn bssid(&self) -> [u8; 6] { self.bssid }
+
+    /// The lease the station holds as the host on the guest's network, with its server; None
+    /// before the lease and after it ends, which leaving the access point and the relay switched
+    /// on (`set_host`) also do, and from a server whose ACK named no server (option 54, which
+    /// RFC 2131 4.3.1 requires).
+    pub fn peer(&self) -> Option<Peer> {
+        let ip = self.lease?;
+        (self.server != [0; 4] && self.server_mac != [0; 6]).then_some(Peer { ip, server: self.server, server_mac: self.server_mac })
+    }
 
     /// The guest rebooted: its access point and everything it knew of the station are gone.
     pub fn restart(&mut self) {
         let (cfg, log, host, stats, attempts) = (self.cfg.clone(), self.log, self.host, self.stats, self.attempts);
-        let (keepalives, renewals) = (self.keepalives, self.renewals);
-        *self = VirtualSta { host, stats, attempts, keepalives, renewals, ..VirtualSta::new(cfg, log) };
+        let (keepalives, renewals, air_dropped) = (self.keepalives, self.renewals, self.air_dropped);
+        *self = VirtualSta { host, stats, attempts, keepalives, renewals, air_dropped, ..VirtualSta::new(cfg, log) };
     }
 
     fn note(&self, s: &str) { if self.log { eprintln!("[wifi-sta] {s}"); } }
@@ -444,6 +464,9 @@ impl VirtualSta {
 
     /// `payload` of `ethertype` to `dst` through the access point, as a data frame to the DS.
     fn send_data(&mut self, at_us: u64, dst: [u8; 6], ethertype: u16, payload: &[u8]) {
+        // a host faster than the guest takes frames (the NAT's poll brings a batch at a time)
+        // would otherwise fill the queue without limit; a real station out of buffers drops too
+        if self.queue.len() >= super::AIR_QUEUE_MAX { self.air_dropped += 1; return; }
         let f = self.data_frame(dst, ethertype, payload);
         self.send(at_us, f);
         if self.host && ethertype != 0x888e {
@@ -519,6 +542,12 @@ impl VirtualSta {
     /// to the server while renewing, broadcast while rebinding. Then the retransmission time: 1 s
     /// while discovering or requesting; while renewing or rebinding one half of the time left to
     /// T2 or to the lease's end, at least 60 s (RFC 2131 4.4.5), and at most that time.
+    ///
+    /// The lease counts from when the original REQUEST was sent (RFC 2131 4.4.1, and 4.4.5 for a
+    /// renewal). A retransmission keeps the exchange's `xid`, so an ACK may answer any REQUEST of
+    /// the exchange: the station keeps the first one's time. The server counts from a REQUEST it
+    /// received, never from before the first went out, so the station's lease does not end after
+    /// the server's. Renewing and rebinding are exchanges of their own (`lease_timer`).
     fn dhcp_send(&mut self, now_us: u64) {
         let (request, held) = (self.dhcp != Dhcp::Discovering, matches!(self.dhcp, Dhcp::Renewing | Dhcp::Rebinding));
         let ciaddr = if held { self.lease.unwrap_or([0; 4]) } else { [0; 4] };
@@ -534,6 +563,7 @@ impl VirtualSta {
         let unicast = self.dhcp == Dhcp::Renewing && self.server != [0; 4] && self.server_mac != [0; 6];
         let (ip_dst, eth_dst) = if unicast { (self.server, self.server_mac) } else { ([255; 4], [0xff; 6]) };
         let ip = ipv4(17, ciaddr, ip_dst, &udp);
+        self.request_us = if request { Some(self.request_us.unwrap_or(now_us + 200)) } else { None };
         self.send_data(now_us + 200, eth_dst, 0x0800, &ip);
         let until = match self.dhcp { Dhcp::Renewing => self.t2_us, Dhcp::Rebinding => self.lease_end_us, _ => now_us + RETRY_US };
         self.deadline_us = Some(until.min(now_us + (until.saturating_sub(now_us) / 2).max(60_000_000)));
@@ -541,7 +571,10 @@ impl VirtualSta {
 
     /// A lease timer is up (RFC 2131 4.4.5): at T1 the station renews with its server, at T2 it
     /// rebinds with any server, and at the lease's end it gives the address up, so ARP no longer
-    /// answers for it, and starts again with DISCOVER. Each step goes out at once.
+    /// answers for it, and starts again with DISCOVER. Each step goes out at once. Renewing and
+    /// rebinding each take a new `xid`, so a late ACK to a renewing REQUEST is discarded (4.4.5) and
+    /// a rebinding ACK counts from the first rebinding REQUEST, not from T1: counted from T1, an
+    /// ACK that shortens the lease could end it before it arrived.
     fn lease_timer(&mut self, now_us: u64) {
         if self.dhcp == Dhcp::Bound { self.xid = self.xid.wrapping_add(1); }                  // a new exchange
         if now_us >= self.lease_end_us {
@@ -550,6 +583,7 @@ impl VirtualSta {
             (self.t1_us, self.t2_us, self.lease_end_us) = (u64::MAX, u64::MAX, u64::MAX);
         } else if now_us >= self.t2_us {
             if self.dhcp != Dhcp::Rebinding { self.note("T2: rebinding the lease"); }
+            if self.dhcp == Dhcp::Renewing { (self.xid, self.request_us) = (self.xid.wrapping_add(1), None); }   // a new exchange
             self.dhcp = Dhcp::Rebinding;
         } else if now_us >= self.t1_us {
             if self.dhcp != Dhcp::Renewing { self.note("T1: renewing the lease"); }
@@ -561,8 +595,8 @@ impl VirtualSta {
     /// An ACK binds `ip` with the times it gives: the lease (option 51) in seconds, T1 (58) and
     /// T2 (59), by default 0.5 and 0.875 of the lease (RFC 2131 4.4.5); ESP-IDF v5.5.4's DHCP server
     /// sends 51 and neither of the others. Without 51, or with 0xffffffff, the lease has no end and
-    /// is never renewed.
-    fn bind(&mut self, ip: [u8; 4], times: [Option<u32>; 3], now_us: u64) {
+    /// is never renewed. The times count from `sent_us`, when the exchange's first REQUEST went out.
+    fn bind(&mut self, ip: [u8; 4], times: [Option<u32>; 3], sent_us: u64) {
         // a lease, T1 or T2 under 1 s is taken as 1 s: one of 0 would have the station ask again
         // in every round
         let us = |t: Option<u32>| t.map(|s| (u64::from(s) * 1_000_000).max(RETRY_US));
@@ -572,9 +606,10 @@ impl VirtualSta {
                 // a server's T2 past the lease or T1 past T2 is held to it
                 let l = (u64::from(l) * 1_000_000).max(RETRY_US);
                 let t2 = us(times[2]).unwrap_or(l / 8 * 7).min(l);
-                (now_us + us(times[1]).unwrap_or(l / 2).min(t2), now_us + t2, now_us + l)
+                (sent_us.saturating_add(us(times[1]).unwrap_or(l / 2).min(t2)), sent_us.saturating_add(t2), sent_us.saturating_add(l))
             }
         };
+        self.request_us = None;
         if self.lease.is_some() { self.renewals += 1; }
         (self.dhcp, self.lease) = (Dhcp::Bound, Some(ip));
         self.deadline_us = (self.t1_us != u64::MAX).then_some(self.t1_us);
@@ -611,7 +646,7 @@ impl VirtualSta {
             (5, Dhcp::Requesting | Dhcp::Renewing | Dhcp::Rebinding) => {                    // ACK
                 if let Some(s) = server { self.server = s; }
                 self.server_mac = src_mac;
-                self.bind(yiaddr, times, now_us);
+                self.bind(yiaddr, times, self.request_us.unwrap_or(now_us));
             }
             (6, Dhcp::Requesting) => { self.dhcp = Dhcp::Discovering; self.dhcp_send(now_us); }   // NAK
             (6, Dhcp::Renewing | Dhcp::Rebinding) => {
@@ -624,12 +659,17 @@ impl VirtualSta {
         }
     }
 
+    /// T1, T2 and the lease's end, in emulated µs.
+    #[cfg(test)]
+    pub(super) fn lease_times(&self) -> (u64, u64, u64) { (self.t1_us, self.t2_us, self.lease_end_us) }
+
     /// The end-of-run line.
     pub fn report(&self) -> String {
         let problem = match (&self.problem, self.state) { (Some(p), StaLink::Listening) => format!("; {p}"), _ => String::new() };
         let mut more = String::new();
         if self.keepalives > 0 { more += &format!(", {} keep-alives", self.keepalives); }
         if self.renewals > 0 { more += &format!(", {} lease renewals", self.renewals); }
+        if self.air_dropped > 0 { more += &format!(", {} data frames dropped: air queue full", self.air_dropped); }
         format!("[emu] wifi-sta: '{}' {:?}, {} joins in {} attempts, lease {}, {} frames to the access point, {} data frames from it{more}{problem}",
             self.cfg.ssid, self.state, self.stats.0, self.attempts, self.lease.map_or("none".into(), dotted), self.stats.1, self.stats.2)
     }

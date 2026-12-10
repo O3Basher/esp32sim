@@ -1,6 +1,10 @@
 //! User-mode NAT: guest TCP and UDP flows are relayed through a host transport (`NatTransport`):
-//! natively `StdTransport`, ordinary host sockets, which also carries `--hostfwd` inbound TCP to
-//! the station.
+//! natively `StdTransport`, ordinary host sockets, which also carries `--hostfwd` inbound TCP
+//! connections and UDP datagrams to the station.
+//!
+//! Behind `--wifi`'s access point the NAT is the gateway, 10.0.2.2. Behind `--wifi-sta`'s virtual
+//! station (`set_peer`) it carries `--hostfwd` only: the forwarded connections and datagrams come
+//! from the station's leased address and MAC, to the guest's own access point.
 //!
 //! TCP uses bounded buffers in both directions. SYN, data and FIN share one retransmission queue,
 //! so a dropped virtual-air frame cannot discard acknowledged guest bytes or strand a handshake.
@@ -32,6 +36,11 @@ const MAX_FLOWS: usize = 64;
 const UDP_BATCH: usize = 16;
 /// Accepted inbound connections waiting for the station MAC; a new one drops the oldest.
 const MAX_PENDING: usize = 16;
+/// New `--hostfwd udp:` senders taken per poll; more wait in the host socket for later polls.
+const UDP_ACCEPT: usize = 16;
+/// The most a datagram carries in one 1500-byte IP packet (20-byte IP and 8-byte UDP headers);
+/// a longer one, either way, is dropped rather than handed on over the MTU.
+const MAX_UDP_PAYLOAD: usize = 1472;
 const GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
 const STATION_IP: [u8; 4] = [10, 0, 2, 15];
 const INBOUND_PORT_BASE: u16 = 50_000;
@@ -68,24 +77,34 @@ impl Sent {
     fn len(&self) -> usize { self.data.len() + usize::from(self.flags & (SYN | FIN) != 0) }
 }
 
-/// One `--hostfwd` listener: a host TCP port that becomes a SYN to the station.
+/// One `--hostfwd` listener: a host TCP port whose connections become SYNs to the station, or a
+/// host UDP port whose datagrams go to the station, each sender's from a gateway port of its own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostFwdSpec {
+    pub udp: bool,
     pub bind: SocketAddr,
     pub guest_ip: [u8; 4],
     pub guest_port: u16,
 }
 
 impl HostFwdSpec {
-    /// `tcp:[hostaddr]:hostport-[guestaddr]:guestport`. Empty host binds loopback; empty guest is 10.0.2.15.
-    pub fn parse(spec: &str) -> Result<Self, String> {
-        let rest = match spec.strip_prefix("tcp:") {
-            Some(rest) => rest,
-            None if spec.starts_with("udp:") => return Err("UDP host forwarding is not supported".into()),
-            None => return Err(format!("invalid --hostfwd {spec:?}: expected tcp:HOST:HOSTPORT-GUEST:GUESTPORT")),
+    /// The guest address of a forward to the guest's own access point (`--wifi-sta`): the DHCP
+    /// server that leased the virtual station its address, once it has one (`Nat::set_peer`).
+    pub const TO_ACCESS_POINT: [u8; 4] = [0; 4];
+
+    /// `tcp|udp:[hostaddr]:hostport-[guestaddr]:guestport`. Empty host binds loopback; empty guest is 10.0.2.15.
+    pub fn parse(spec: &str) -> Result<Self, String> { Self::parse_to(spec, STATION_IP) }
+
+    /// `parse` with an empty guest address meaning `default_guest`: `TO_ACCESS_POINT` for a
+    /// forward through the virtual station, where 0.0.0.0 given means the same.
+    pub fn parse_to(spec: &str, default_guest: [u8; 4]) -> Result<Self, String> {
+        let expected = || format!("invalid --hostfwd {spec:?}: expected tcp:HOST:HOSTPORT-GUEST:GUESTPORT or udp:HOST:HOSTPORT-GUEST:GUESTPORT");
+        let (udp, rest) = match (spec.strip_prefix("tcp:"), spec.strip_prefix("udp:")) {
+            (Some(rest), _) => (false, rest),
+            (_, Some(rest)) => (true, rest),
+            _ => return Err(expected()),
         };
-        let (left, right) = rest.split_once('-')
-            .ok_or_else(|| format!("invalid --hostfwd {spec:?}: expected tcp:HOST:HOSTPORT-GUEST:GUESTPORT"))?;
+        let (left, right) = rest.split_once('-').ok_or_else(expected)?;
         let (host, host_port) = left.rsplit_once(':')
             .ok_or_else(|| format!("invalid --hostfwd {spec:?}: missing host port"))?;
         let (guest, guest_port) = right.rsplit_once(':')
@@ -97,13 +116,13 @@ impl HostFwdSpec {
         };
         let host_port: u16 = host_port.parse().map_err(|_| format!("invalid --hostfwd host port {host_port:?}"))?;
         let guest_ip = if guest.is_empty() {
-            STATION_IP
+            default_guest
         } else {
             guest.parse::<Ipv4Addr>().map_err(|_| format!("invalid --hostfwd guest address {guest:?}"))?.octets()
         };
         let guest_port: u16 = guest_port.parse().map_err(|_| format!("invalid --hostfwd guest port {guest_port:?}"))?;
         if guest_port == 0 { return Err("--hostfwd guest port must be 1..=65535".into()); }
-        Ok(Self { bind: SocketAddr::new(host_ip, host_port), guest_ip, guest_port })
+        Ok(Self { udp, bind: SocketAddr::new(host_ip, host_port), guest_ip, guest_port })
     }
 }
 
@@ -116,6 +135,8 @@ struct Pending {
 
 struct Tcp {
     guest_mac: [u8; 6], guest_ip: [u8; 4], guest_port: u16, dst_ip: [u8; 4], dst_port: u16,
+    /// the MAC the flow's frames come from (`Nat::gw_mac` when it began)
+    our_mac: [u8; 6],
     inbound: bool,
     state: FlowState,
     guest_write: GuestWrite,
@@ -172,7 +193,7 @@ impl Tcp {
         seg.extend_from_slice(data);
         let check = transport_checksum(&self.dst_ip, &self.guest_ip, 6, &seg);
         seg[16..18].copy_from_slice(&check.to_be_bytes());
-        ethernet(&self.guest_mac, &GATEWAY_MAC, 0x0800, &ip_packet(6, &self.dst_ip, &self.guest_ip, &seg))
+        ethernet(&self.guest_mac, &self.our_mac, 0x0800, &ip_packet(6, &self.dst_ip, &self.guest_ip, &seg))
     }
 
     fn send(&mut self, flags: u8, data: Vec<u8>, now_us: u64) -> Vec<u8> {
@@ -224,10 +245,15 @@ impl Write for FlowWriter<'_> {
     fn flush(&mut self) -> io::Result<()> { Ok(()) }
 }
 
+/// A guest UDP flow. An inbound one (`--hostfwd udp:`) is one host sender's datagrams to the
+/// forwarded guest port, from the gateway's `dst_port`; the guest's replies there go back to it.
 struct Udp {
     guest_mac: [u8; 6], guest_ip: [u8; 4], guest_port: u16, dst_ip: [u8; 4], dst_port: u16,
     reply_src: [u8; 4], // DNS's guest-visible address, before host resolver redirection
     id: FlowId,
+    inbound: bool,
+    /// the guest has sent on the flow: always for its own, once it answered for an inbound one
+    guest_sent: bool,
     last_activity_us: u64,
 }
 
@@ -263,7 +289,16 @@ pub struct Nat {
     dns: VecDeque<DnsQuery>,
     transport: Box<dyn NatTransport>,
     pending: Vec<Pending>,
+    /// the guest's MAC, where the NAT's frames go
     sta_mac: [u8; 6],
+    /// the NAT's own address and MAC on the guest's network: the gateway's, or behind a virtual
+    /// station its lease and MAC (`set_peer`)
+    gw_ip: [u8; 4],
+    gw_mac: [u8; 6],
+    /// where a forward to `HostFwdSpec::TO_ACCESS_POINT` goes (`set_peer`)
+    guest_ap: [u8; 4],
+    /// only the `--hostfwd` flows: the guest's own new ones are not relayed (`set_peer`)
+    forwards_only: bool,
     next_eph: u16,
     isn: u32,
     pub resolver: [u8; 4],
@@ -272,6 +307,12 @@ pub struct Nat {
     /// `--hostfwd` listeners on the transport (`StdTransport::listen`), for the report line
     pub hostfwd: u64,
     pub udp_flows: u64,
+    /// UDP flows a host sender began through a `--hostfwd udp:` port
+    pub udp_inbound: u64,
+    /// new `--hostfwd udp:` senders turned away: the table was full of flows the guest has sent on
+    pub udp_refused: u64,
+    /// datagrams over `MAX_UDP_PAYLOAD` bytes, either way, dropped
+    pub udp_oversize: u64,
     pub udp_evicted: u64, pub udp_send_errors: u64,
     pub bytes_to_host: u64, pub bytes_to_guest: u64,
     /// answers to DNS queries the transport resolved itself
@@ -286,15 +327,59 @@ impl Nat {
     /// The NAT over another host transport.
     pub fn with_transport(log: bool, transport: Box<dyn NatTransport>) -> Self {
         Self { tcp: Vec::new(), udp: Vec::new(), dns: VecDeque::new(), resolver: transport.resolver(), transport,
-            pending: Vec::new(), sta_mac: [0; 6], next_eph: INBOUND_PORT_BASE, isn: 0x1000, log,
+            pending: Vec::new(), sta_mac: [0; 6], gw_ip: GATEWAY_IP, gw_mac: GATEWAY_MAC, guest_ap: HostFwdSpec::TO_ACCESS_POINT,
+            forwards_only: false, next_eph: INBOUND_PORT_BASE, isn: 0x1000, log,
             tcp_opened: 0, tcp_refused: 0, tcp_accepted: 0, hostfwd: 0,
-            udp_flows: 0, udp_evicted: 0, udp_send_errors: 0, bytes_to_host: 0, bytes_to_guest: 0,
+            udp_flows: 0, udp_inbound: 0, udp_refused: 0, udp_oversize: 0, udp_evicted: 0, udp_send_errors: 0, bytes_to_host: 0, bytes_to_guest: 0,
             dns_answers: 0 }
     }
 
     /// The station MAC learned from the virtual network; inbound SYNs wait until it is known.
     pub fn set_station(&mut self, mac: [u8; 6]) {
         if mac != [0; 6] { self.sta_mac = mac; }
+    }
+
+    /// Behind a virtual station on the guest's own network (`--wifi-sta`): forwarded flows come
+    /// from `local_ip` and `local_mac`, the station's lease and its MAC, in place of the gateway's,
+    /// and go to `guest_mac`; a forward without a guest address (`HostFwdSpec::TO_ACCESS_POINT`)
+    /// goes to `guest_ap`, the DHCP server that leased the address. From the first call the NAT
+    /// carries the forwards only: the guest's own new connections and datagrams to the station are
+    /// not relayed to the host, as there is no gateway behind a station.
+    pub fn set_peer(&mut self, local_ip: [u8; 4], local_mac: [u8; 6], guest_mac: [u8; 6], guest_ap: [u8; 4]) {
+        (self.gw_ip, self.gw_mac, self.sta_mac, self.guest_ap, self.forwards_only) = (local_ip, local_mac, guest_mac, guest_ap, true);
+    }
+    /// The virtual station has no lease: forwarded connections and datagrams wait for the next.
+    pub fn clear_peer(&mut self) { self.sta_mac = [0; 6]; }
+
+    /// Where a forward goes: its guest address, or for `TO_ACCESS_POINT` the guest's access point.
+    fn forward_to(&self, guest_ip: [u8; 4]) -> [u8; 4] { if guest_ip == HostFwdSpec::TO_ACCESS_POINT { self.guest_ap } else { guest_ip } }
+
+    /// An Ethernet frame the guest sent to the station `set_peer` names: a TCP segment or a UDP
+    /// datagram of a forwarded flow, to its local address. Returns the frames for the guest.
+    /// Anything else, malformed, fragmented or for no flow, is left alone, and so is every frame
+    /// before the first `set_peer`: until then the NAT would relay the guest's own traffic (its
+    /// DHCP broadcasts, say) to the host as `--wifi`'s gateway does.
+    pub fn from_guest(&mut self, eth: &[u8], now_us: u64) -> Vec<Vec<u8>> {
+        if !self.forwards_only || eth.len() < 34 || eth[12..14] != [0x08, 0x00] { return Vec::new(); }
+        let p = &eth[14..];
+        let ihl = ((p[0] & 0xf) as usize) * 4;
+        let total = u16::from_be_bytes([p[2], p[3]]) as usize;
+        if p[0] >> 4 != 4 || ihl < 20 || total < ihl || total > p.len() || u16::from_be_bytes([p[6], p[7]]) & 0x3fff != 0 { return Vec::new(); }
+        // a flow matches on both addresses, so a frame for another address finds none
+        let (sip, dip): ([u8; 4], [u8; 4]) = (p[12..16].try_into().unwrap(), p[16..20].try_into().unwrap());
+        let gmac: [u8; 6] = eth[6..12].try_into().unwrap();
+        let body = &p[ihl..total];
+        match p[9] {
+            6 => self.tcp_in(&gmac, &sip, &dip, body, now_us),
+            17 if body.len() >= 8 => {
+                let len = u16::from_be_bytes([body[4], body[5]]) as usize;
+                if len < 8 || len > body.len() { return Vec::new(); }
+                let (sport, dport) = (u16::from_be_bytes([body[0], body[1]]), u16::from_be_bytes([body[2], body[3]]));
+                self.udp_out(&gmac, &sip, sport, &dip, &dip, dport, &body[8..len], now_us);
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// Snapshot TCP transport state without polling sockets, retransmitting or expiring flows.
@@ -340,27 +425,26 @@ impl Nat {
     #[allow(clippy::too_many_arguments, reason = "packet fields stay explicit at the protocol boundary")]
     pub fn udp_out(&mut self, gmac: &[u8; 6], gip: &[u8; 4], sport: u16, dip: &[u8; 4], reply_src: &[u8; 4],
                    dport: u16, payload: &[u8], now_us: u64) {
+        if payload.len() > MAX_UDP_PAYLOAD {
+            self.udp_oversize += 1;
+            if self.log { eprintln!("[nat] UDP {}:{} -> {}:{} dropped: {} bytes", ip(gip), sport, ip(dip), dport, payload.len()); }
+            return;
+        }
         let idx = self.udp.iter().position(|f| f.guest_ip == *gip && f.guest_port == sport && f.dst_ip == *dip && f.dst_port == dport);
         let idx = match idx {
             Some(i) => i,
+            None if self.forwards_only => return,
             None => {
                 let Ok(id) = self.transport.udp_open(SocketAddrV4::new(ip(dip), dport)) else { return };
-                if self.udp.len() >= MAX_FLOWS {
-                    let oldest = self.udp.iter().enumerate().max_by_key(|(_, f)| now_us.wrapping_sub(f.last_activity_us)).unwrap().0;
-                    let evicted = self.udp.remove(oldest);
-                    self.transport.udp_close(evicted.id);
-                    self.udp_evicted += 1;
-                    if self.log { eprintln!("[nat] UDP evicted least recently active flow (table full)"); }
-                }
-                self.udp.push(Udp { guest_mac: *gmac, guest_ip: *gip, guest_port: sport, dst_ip: *dip, dst_port: dport,
-                    reply_src: *reply_src, id, last_activity_us: now_us });
-                self.udp_flows += 1;
+                self.udp_insert(Udp { guest_mac: *gmac, guest_ip: *gip, guest_port: sport, dst_ip: *dip, dst_port: dport,
+                    reply_src: *reply_src, id, inbound: false, guest_sent: true, last_activity_us: now_us }, now_us);
                 if self.log { eprintln!("[nat] UDP {}:{} -> {}:{} ({} bytes)", ip(gip), sport, ip(dip), dport, payload.len()); }
                 self.udp.len() - 1
             }
         };
         let flow = &mut self.udp[idx];
         flow.last_activity_us = now_us;
+        flow.guest_sent = true;
         match self.transport.udp_send(flow.id, payload) {
             Ok(n) => self.bytes_to_host += n as u64,
             Err(e) => {
@@ -368,6 +452,24 @@ impl Nat {
                 if self.log { eprintln!("[nat] UDP {}:{} send failed: {}", ip(dip), dport, e); }
             }
         }
+    }
+
+    /// A new UDP flow at the end of the table; a full table first gives up its least recently
+    /// active flow.
+    fn udp_insert(&mut self, flow: Udp, now_us: u64) {
+        if self.udp.len() >= MAX_FLOWS {
+            let oldest = self.udp.iter().enumerate().max_by_key(|(_, f)| now_us.wrapping_sub(f.last_activity_us)).unwrap().0;
+            self.udp_evict(oldest);
+        }
+        self.udp.push(flow);
+        self.udp_flows += 1;
+    }
+
+    fn udp_evict(&mut self, i: usize) {
+        let evicted = self.udp.remove(i);
+        self.transport.udp_close(evicted.id);
+        self.udp_evicted += 1;
+        if self.log { eprintln!("[nat] UDP evicted least recently active flow (table full)"); }
     }
 
     pub fn tcp_in(&mut self, gmac: &[u8; 6], gip: &[u8; 4], dip: &[u8; 4], seg: &[u8], now_us: u64) -> Vec<Vec<u8>> {
@@ -383,6 +485,7 @@ impl Nat {
         let window = u16::from_be_bytes([seg[14], seg[15]]);
         let idx = self.tcp.iter().position(|c| c.guest_ip == *gip && c.guest_port == sport && c.dst_port == dport && c.dst_ip == *dip);
         if flags & (SYN | ACK | RST) == SYN && idx.is_none() {
+            if self.forwards_only { return Vec::new(); }
             let evict = if self.tcp.len() >= MAX_FLOWS {
                 // Finished flows remember final ACKs only while their bounded slots are spare.
                 let Some(i) = self.tcp.iter().position(|c| matches!(c.state, FlowState::TimeWait | FlowState::Closed)) else { return Vec::new() };
@@ -391,7 +494,7 @@ impl Nat {
             let Some(id) = self.transport.tcp_connect(SocketAddrV4::new(ip(dip), dport)) else { return Vec::new() };
             if let Some(i) = evict { self.tcp.remove(i); }
             self.isn = self.isn.wrapping_add(0x10000);
-            self.tcp.push(Tcp { guest_mac: *gmac, guest_ip: *gip, guest_port: sport, dst_ip: *dip, dst_port: dport,
+            self.tcp.push(Tcp { guest_mac: *gmac, guest_ip: *gip, guest_port: sport, dst_ip: *dip, dst_port: dport, our_mac: self.gw_mac,
                 inbound: false, state: FlowState::Connecting(id), guest_write: GuestWrite::Open, host_closed: false,
                 our_seq: self.isn, guest_seq: seq.wrapping_add(1), guest_window: window,
                 to_host: VecDeque::new(), unacked: VecDeque::new(), last_activity_us: now_us });
@@ -448,7 +551,8 @@ impl Nat {
         for _ in 0..1000u16 {
             let port = self.next_eph;
             self.next_eph = if self.next_eph == u16::MAX { INBOUND_PORT_BASE } else { self.next_eph + 1 };
-            if port >= INBOUND_PORT_BASE && !self.tcp.iter().any(|c| c.inbound && c.dst_port == port) { return Some(port); }
+            if port >= INBOUND_PORT_BASE && !self.tcp.iter().any(|c| c.inbound && c.dst_port == port)
+                && !self.udp.iter().any(|f| f.inbound && f.dst_port == port) { return Some(port); }
         }
         None
     }
@@ -474,13 +578,48 @@ impl Nat {
             }
             let Some(eph) = self.alloc_eph() else { self.pending.push(p); continue; };
             self.isn = self.isn.wrapping_add(0x10000);
-            let mut c = Tcp { guest_mac: self.sta_mac, guest_ip: p.guest_ip, guest_port: p.guest_port,
-                dst_ip: GATEWAY_IP, dst_port: eph, inbound: true, state: FlowState::Connected(p.id),
+            let mut c = Tcp { guest_mac: self.sta_mac, guest_ip: self.forward_to(p.guest_ip), guest_port: p.guest_port,
+                dst_ip: self.gw_ip, dst_port: eph, our_mac: self.gw_mac, inbound: true, state: FlowState::Connected(p.id),
                 guest_write: GuestWrite::Open, host_closed: false, our_seq: self.isn, guest_seq: 0,
                 guest_window: WINDOW, to_host: VecDeque::new(), unacked: VecDeque::new(), last_activity_us: now_us };
-            if self.log { eprintln!("[nat] TCP hostfwd SYN {}:{} -> {}:{}", ip(&GATEWAY_IP), eph, ip(&c.guest_ip), c.guest_port); }
+            if self.log { eprintln!("[nat] TCP hostfwd SYN {}:{} -> {}:{}", ip(&self.gw_ip), eph, ip(&c.guest_ip), c.guest_port); }
             out.push(c.send(SYN, Vec::new(), now_us));
             self.tcp.push(c);
+        }
+    }
+
+    /// The UDP senders new at a `--hostfwd udp:` port, at most `UDP_ACCEPT` a poll, each a flow
+    /// from a gateway port of its own to the forwarded guest port, once the station's MAC is known;
+    /// until then their datagrams wait in the transport.
+    ///
+    /// A host sender must not cost the guest its own flows. On a full table a new sender takes the
+    /// slot of the least recently active inbound flow the guest has never sent on, as a NAT drops
+    /// an unanswered entry first; a flow taken this poll has not delivered yet and keeps its slot.
+    /// With no such flow, or no free gateway port, the sender is turned away: its flow is closed
+    /// and the datagram lost. The guest's own new flows still take the least recently active slot
+    /// of any kind (`udp_insert`).
+    fn accept_udp(&mut self, now_us: u64) {
+        if self.sta_mac == [0; 6] { return; }
+        let mut fresh = 0;
+        for (id, guest_ip, guest_port) in self.transport.udp_accept(UDP_ACCEPT) {
+            let full = self.udp.len() >= MAX_FLOWS;
+            let victim = if full { self.udp[..self.udp.len() - fresh].iter().enumerate().filter(|(_, f)| !f.guest_sent)
+                .max_by_key(|(_, f)| now_us.wrapping_sub(f.last_activity_us)).map(|(i, _)| i) } else { None };
+            let eph = if !full || victim.is_some() { self.alloc_eph() } else { None };
+            let Some(eph) = eph else {
+                self.transport.udp_close(id);
+                self.udp_refused += 1;
+                if self.log { eprintln!("[nat] UDP hostfwd -> {}:{} turned away (table full)", ip(&guest_ip), guest_port); }
+                continue;
+            };
+            if let Some(i) = victim { self.udp_evict(i); }
+            let guest_ip = self.forward_to(guest_ip);
+            if self.log { eprintln!("[nat] UDP hostfwd {}:{} -> {}:{}", ip(&self.gw_ip), eph, ip(&guest_ip), guest_port); }
+            self.udp.push(Udp { guest_mac: self.sta_mac, guest_ip, guest_port, dst_ip: self.gw_ip, dst_port: eph,
+                reply_src: self.gw_ip, id, inbound: true, guest_sent: false, last_activity_us: now_us });
+            self.udp_flows += 1;
+            self.udp_inbound += 1;
+            fresh += 1;
         }
     }
 
@@ -489,6 +628,8 @@ impl Nat {
         let mut out = Vec::new();
         self.accept_inbound();
         self.start_pending(now_us, &mut out);
+        self.accept_udp(now_us);
+        let gw_mac = self.gw_mac;
         let transport = &mut *self.transport;
         for c in &mut self.tcp {
             if c.closed() { continue; }
@@ -551,14 +692,20 @@ impl Nat {
             if let Some(frame) = c.retransmit(now_us) { out.push(frame); }
         }
         for flow in &mut self.udp {
-            let mut buf = [0; 2048];
+            // one byte over the limit, so a longer datagram, cut short to fit, still shows as too long
+            let mut buf = [0; MAX_UDP_PAYLOAD + 1];
             for _ in 0..UDP_BATCH {
                 let Ok(n) = transport.udp_recv(flow.id, &mut buf) else { break };
-                if self.log { eprintln!("[nat] UDP reply {} bytes -> guest port {}", n, flow.guest_port); }
+                if n > MAX_UDP_PAYLOAD {
+                    self.udp_oversize += 1;
+                    if self.log { eprintln!("[nat] UDP {} over {} bytes -> guest port {} dropped", if flow.inbound { "hostfwd" } else { "reply" }, MAX_UDP_PAYLOAD, flow.guest_port); }
+                    continue;
+                }
+                if self.log { eprintln!("[nat] UDP {} {} bytes -> guest port {}", if flow.inbound { "hostfwd" } else { "reply" }, n, flow.guest_port); }
                 self.bytes_to_guest += n as u64;
                 flow.last_activity_us = now_us;
                 let udp = udp_packet(&flow.reply_src, &flow.guest_ip, flow.dst_port, flow.guest_port, &buf[..n]);
-                out.push(ethernet(&flow.guest_mac, &GATEWAY_MAC, 0x0800, &ip_packet(17, &flow.reply_src, &flow.guest_ip, &udp)));
+                out.push(ethernet(&flow.guest_mac, &gw_mac, 0x0800, &ip_packet(17, &flow.reply_src, &flow.guest_ip, &udp)));
             }
         }
         while let Some((qid, result)) = transport.resolved() {
@@ -572,7 +719,7 @@ impl Nat {
             }
             self.dns_answers += 1;
             let udp = udp_packet(&q.dns_ip, &q.guest_ip, 53, q.guest_port, &dns_reply(&q.query, q.qtype, addrs, ttl, rcode));
-            out.push(ethernet(&q.guest_mac, &GATEWAY_MAC, 0x0800, &ip_packet(17, &q.dns_ip, &q.guest_ip, &udp)));
+            out.push(ethernet(&q.guest_mac, &gw_mac, 0x0800, &ip_packet(17, &q.dns_ip, &q.guest_ip, &udp)));
         }
         self.dns.retain(|q| now_us.wrapping_sub(q.at_us) < DNS_PENDING_US);
         self.tcp.retain(|c| {

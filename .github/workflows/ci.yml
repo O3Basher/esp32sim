@@ -70,12 +70,20 @@ jobs:
           node wasm/tests/timing-api.mjs web/wasm/esp32sim.wasm
           node wasm/tests/ble-api.mjs web/wasm/esp32sim.wasm web/wasm/fw/public roms/esp32c3_rev3_rom.elf
           node wasm/tests/ble-connection.mjs web/wasm/esp32sim.wasm web/wasm/fw/public roms/esp32c3_rev3_rom.elf
+      # The unchanged PLAYBULB Candle demo against the emulated S3 through web/webble's navigator.bluetooth,
+      # in the runner's Chrome: connect, read, write, notify, disconnect (docs/web-bluetooth.md).
+      - name: Web Bluetooth in Chrome (the real wasm module and worker)
+        run: |
+          tools/fetch-webble-demo.sh
+          ESP32SIM_ROM_DIR=$PWD/roms node tools/webble-browser-test.mjs
       - name: Worker pacing, channel and experiment tests
         run: |
           node tools/worker-pacing-test.mjs
           node tools/worker-channel-test.mjs
           node --test tools/touch-input-test.mjs
           node --test tools/stopwatch-ui-test.mjs
+          node --test tools/webble-adapter.test.mjs tools/webble-worker.test.mjs
+          node --test tools/gpio-trace-ui-test.mjs
       - name: Browser benchmark verdict, configuration and receipt tests
         run: |
           node --test tools/wasm-build-policy.test.mjs
@@ -106,6 +114,6 @@ jobs:
       - name: Clippy (the AArch64-only JIT code)
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Native AArch64 core, JIT memory and encoder tests
-        run: cargo test --release -p xtensa-lx7 -p emu-core
+        run: cargo test --release -p xtensa-lx7 -p emu-core -p riscv-rv32
       - name: Golden outputs with the native JIT
         run: ESP32SIM_ROM_DIR=$PWD/roms cargo test --release -p esp32sim --test goldens -- --include-ignored --skip external_
