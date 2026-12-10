@@ -804,7 +804,7 @@ fn socket_board<S: Soc>(endpoint: Result<socket_board::Endpoint, String>) -> esp
 }
 
 fn validate_esp32_psram(board_name: &str, mb: usize) -> Result<usize, &'static str> {
-    if board_name == "wroom32" && mb != 0 {
+    if matches!(board_name, "wroom32" | "esp32-wroom-32") && mb != 0 {
         return Err("--psram-mb: ESP32-WROOM-32 has no PSRAM (only 0 MiB is supported on wroom32)");
     }
     if !matches!(mb, 0 | 4) { return Err("--psram-mb: classic ESP32 supports only 0 or 4 MiB"); }
@@ -818,9 +818,9 @@ fn setup_esp32(o: &Opts) -> esp32::Machine {
     for (flag, on) in [("--flash-octal", o.flash_octal), ("--efuse-regs", o.efuse_regs.is_some()), ("--regs-init", o.regs_init.is_some()), ("--regstat", o.regstat.is_some())] {
         if on { eprintln!("{} is not available on the classic ESP32", flag); std::process::exit(2); }
     }
-    if o.psram_mb.is_some_and(|mb| !matches!(mb, 0 | 4)) { usage_error("--psram-mb: classic ESP32 supports only 0 or 4 MiB"); }
-    if !o.debug.is_empty() { let mut f = esp_soc::DebugFlags::from_env(); for d in &o.debug { f.parse(d); } m.set_debug(&f); }
     let board = if o.board == "atech14" { "none" } else { &o.board };
+    let psram_bytes = o.psram_mb.map(|mb| validate_esp32_psram(board, mb).unwrap_or_else(|e| usage_error(e)));
+    if !o.debug.is_empty() { let mut f = esp_soc::DebugFlags::from_env(); for d in &o.debug { f.parse(d); } m.set_debug(&f); }
     m.bus.board = match socket_board::Endpoint::parse(board) {
         Some(endpoint) => socket_board::<esp32::Esp32>(endpoint),
         None => {
@@ -836,7 +836,7 @@ fn setup_esp32(o: &Opts) -> esp32::Machine {
     if !o.wifi.is_empty() { attach_wifi(&mut m.bus, o, net_log); }
     attach_wifi_station(&mut m.bus, o, net_log);
     attach_nearby_networks(&mut m.bus.periph.wifi.link, o);
-    if let Some(mb) = o.psram_mb { m.bus.set_psram_size(mb << 20).unwrap_or_else(|e| usage_error(&e)); }
+    if let Some(bytes) = psram_bytes { m.bus.set_psram_size(bytes).unwrap_or_else(|e| usage_error(&e)); }
     m
 }
 
