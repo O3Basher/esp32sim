@@ -873,6 +873,8 @@ pub struct Peripherals {
     pub spi_exec: bool,
     /// Either MCPWM group has its clock (DPORT PERIP_CLK_EN), so `tick` looks at them.
     mcpwm_on: bool,
+    /// Either legacy FRC timer is enabled (`FRC_ENABLE`), so `tick` and `cycles_until_timer` look at `frc`.
+    frc_on: bool,
     clock: ClockTree<1>,
     // Sixth-tick APB phase survives changes of the selected clock source.
     apb_phase: u64,
@@ -899,7 +901,7 @@ device_set! { Peripherals; clock: (clock) CPU_HZ, [(ClockDomain::RtcSlow, 1600)]
     0x4f "I2S0" (i2s[0]) => [32];
     0x6d "I2S1" (i2s[1]) => [33];
     0x46 "FE" (fe) => [];
-    0x47 "FRC_TIMER" (frc) => [SRC_TIMER1, SRC_TIMER2];
+    0x47 "FRC_TIMER" optional (frc) => [SRC_TIMER1, SRC_TIMER2];
     0x4e "I2C_MST" (analog) => [];
     0x73 "WIFI_MAC" (wifi) => [SRC_WIFI_MAC];
     0x74 "WIFI_MAC" alias (wifi) delta 0x1000 => [];
@@ -975,7 +977,7 @@ impl Peripherals {
             timg: [ClassicTimer::new(0), ClassicTimer::new(1)],
             i2c: [esp_periph::i2c::I2c::new_classic(), esp_periph::i2c::I2c::new_classic()],
             misc: Misc::new(),
-            spi_exec: false, mcpwm_on: false,
+            spi_exec: false, mcpwm_on: false, frc_on: false,
             clock: Self::new_clock(),
             apb_phase: 0,
             aes: ClassicAes::new(),
@@ -1141,6 +1143,7 @@ impl Peripherals {
                 && self.dport.ram.read(0xd0) & (1 << 2) == 0;
         }
         if matches!(addr >> 12, 0x3ff00 | 0x3ff56) { self.sync_rmt_outputs(); }
+        if addr >> 12 == 0x3ff47 { self.frc_on = self.frc.enabled(); }
     }
     /// GPIO input edges reach the pulse counter; its interrupt is cached like any optional device's.
     #[cold]
@@ -1165,7 +1168,7 @@ impl Peripherals {
             timer.tick(ticks);
             irq_changed |= before != timer.irq_sources();
         }
-        if self.frc.enabled() { irq_changed |= self.frc.tick_apb(ticks); }
+        if self.frc_on && self.frc.tick_apb(ticks) { self.refresh_optional(0x47); irq_changed = true; }
         // Pace queued host bytes. Only when some UART has any (off the hot path); cpu_scale_half() is half reference
         // ticks per CPU clock (12/6/3/2 = 40/80/160/240 MHz), so this is the current CPU clock.
         if self.uart.iter().any(|u| u.has_queued()) {
@@ -1256,7 +1259,7 @@ impl Peripherals {
                 best = best.min(t.saturating_sub(1).saturating_mul(self.apb_divider()));
             }
         }
-        if self.frc.enabled() {
+        if self.frc_on {
             if let Some(c) = self.frc.apb_deadline_cycles(self.apb_divider()) { best = best.min(c); }
         }
         best.min(u64::from(u32::MAX)) as u32
